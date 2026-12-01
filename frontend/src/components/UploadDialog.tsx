@@ -1,20 +1,23 @@
 /**
  * Import d'une ou plusieurs images (glisser-déposer ou sélection de fichiers).
- * Les fichiers sont envoyés UN PAR UN (3 en parallèle) : chacun a son propre état
- * (en attente, en cours, importé, refusé) et une erreur n'empêche pas les autres.
+ *
+ * Deux temps : 1) on choisit les fichiers et la catégorie (rien n'est encore envoyé),
+ * 2) on clique sur « Importer ». Ainsi la catégorie choisie s'applique bien à tous les fichiers.
+ * Les fichiers sont ensuite envoyés UN PAR UN (3 en parallèle) : chacun a son propre état
+ * (prêt, en cours, importé, refusé) et une erreur n'empêche pas les autres.
  */
 import { useQueryClient } from "@tanstack/react-query";
-import { Check, FileX2, ImageUp, Loader2 } from "lucide-react";
+import { Check, FileX2, ImageUp, Loader2, X } from "lucide-react";
 import { type DragEvent, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { CategorySelect } from "@/components/CategorySelect";
-import { Button, Field, Modal } from "@/components/ui";
+import { Button, Field, IconButton, Modal } from "@/components/ui";
 import { api } from "@/lib/api";
 import { useCategories } from "@/lib/hooks";
 import { cn, formatBytes } from "@/lib/utils";
 
-type Item = { file: File; preview: string; status: "pending" | "uploading" | "done" | "error"; message?: string; id?: number };
+type Item = { file: File; preview: string; status: "ready" | "uploading" | "done" | "error"; message?: string; id?: number };
 
 const ACCEPT = "image/jpeg,image/png,image/webp,image/bmp,image/tiff,image/gif";
 const MAX_MB = 20;
@@ -25,23 +28,39 @@ export function UploadDialog({ open, onClose, defaultCategory }: { open: boolean
   const { data: categories = [] } = useCategories();
   const [items, setItems] = useState<Item[]>([]);
   const [category, setCategory] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const touched = useRef(false); // l'utilisateur a-t-il déjà choisi une catégorie lui-même ?
 
   useEffect(() => {
     if (open) {
       setItems([]);
-      // on propose la catégorie ouverte dans la galerie (la sienne ou une catégorie de GHIM-10K)
-      setCategory(categories.some((c) => c.id === defaultCategory) ? defaultCategory : null);
+      setBusy(false);
+      touched.current = false;
     }
-  }, [open]); // seulement à l'ouverture de la fenêtre
+  }, [open]);
+  // Catégorie proposée : celle ouverte dans la galerie (la sienne ou une catégorie de GHIM-10K),
+  // y compris si la liste des catégories arrive après l'ouverture de la fenêtre.
+  useEffect(() => {
+    if (open && !touched.current) setCategory(categories.some((c) => c.id === defaultCategory) ? defaultCategory : null);
+  }, [open, defaultCategory, categories]);
   useEffect(() => () => items.forEach((i) => URL.revokeObjectURL(i.preview)), [items]);
 
   const update = (file: File, patch: Partial<Item>) =>
     setItems((list) => list.map((i) => (i.file === file ? { ...i, ...patch } : i)));
 
+  // 1er temps : on ajoute les fichiers à la liste, SANS les envoyer
+  const addFiles = (files: File[]) =>
+    setItems((list) => [
+      ...list,
+      ...files.map((file) =>
+        file.size > MAX_MB * 1024 * 1024
+          ? { file, preview: URL.createObjectURL(file), status: "error" as const, message: `Refusée : plus de ${MAX_MB} Mo` }
+          : { file, preview: URL.createObjectURL(file), status: "ready" as const },
+      ),
+    ]);
+
   const uploadOne = async (file: File) => {
-    if (file.size > MAX_MB * 1024 * 1024) return update(file, { status: "error", message: `Refusée : plus de ${MAX_MB} Mo` });
     update(file, { status: "uploading" });
     try {
       const r = await api.upload([file], category);
@@ -55,14 +74,15 @@ export function UploadDialog({ open, onClose, defaultCategory }: { open: boolean
     }
   };
 
-  const addFiles = async (files: File[]) => {
-    const fresh = files.map((file) => ({ file, preview: URL.createObjectURL(file), status: "pending" as const }));
-    setItems((list) => [...list, ...fresh]);
-    const queue = [...files];
+  // 2e temps : envoi de tous les fichiers prêts, avec la catégorie choisie
+  const startUpload = async () => {
+    const queue = items.filter((i) => i.status === "ready").map((i) => i.file);
+    setBusy(true);
     const worker = async () => {
       for (let f = queue.shift(); f; f = queue.shift()) await uploadOne(f);
     };
     await Promise.all([worker(), worker(), worker()]); // 3 envois en parallèle au maximum
+    setBusy(false);
     qc.invalidateQueries({ queryKey: ["images"] });
     qc.invalidateQueries({ queryKey: ["categories"] });
   };
@@ -73,9 +93,10 @@ export function UploadDialog({ open, onClose, defaultCategory }: { open: boolean
     addFiles(Array.from(e.dataTransfer.files));
   };
 
+  const ready = items.filter((i) => i.status === "ready").length;
   const done = items.filter((i) => i.status === "done").length;
   const errors = items.filter((i) => i.status === "error").length;
-  const running = items.filter((i) => i.status === "uploading" || i.status === "pending").length;
+  const running = items.filter((i) => i.status === "uploading").length;
 
   return (
     <Modal
@@ -87,21 +108,29 @@ export function UploadDialog({ open, onClose, defaultCategory }: { open: boolean
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-3">
           <span className="text-[13px] text-muted">
-            {items.length ? `${done} importée(s) · ${running} en cours · ${errors} refusée(s)` : "Aucun fichier"}
+            {items.length
+              ? `${ready} prête(s) · ${running} en cours · ${done} importée(s) · ${errors} refusée(s)`
+              : "Choisissez des fichiers, puis la catégorie"}
           </span>
           <div className="flex gap-2.5">
-            <Button variant="secondary" onClick={onClose}>
+            <Button variant="secondary" onClick={onClose} disabled={busy}>
               Fermer
             </Button>
-            <Button
-              disabled={!done || running > 0}
-              onClick={() => {
-                onClose();
-                navigate(category ? `/?cat=${category}` : "/?scope=mine");
-              }}
-            >
-              Voir dans la galerie
-            </Button>
+            {ready > 0 || busy ? (
+              <Button loading={busy} icon={<ImageUp className="size-[18px]" />} onClick={startUpload}>
+                Importer {ready > 0 ? `${ready} image(s)` : ""}
+              </Button>
+            ) : (
+              <Button
+                disabled={!done}
+                onClick={() => {
+                  onClose();
+                  navigate(category ? `/?cat=${category}` : "/?scope=mine");
+                }}
+              >
+                Voir dans la galerie
+              </Button>
+            )}
           </div>
         </div>
       }
@@ -126,7 +155,6 @@ export function UploadDialog({ open, onClose, defaultCategory }: { open: boolean
           ou <span className="font-semibold text-primary underline">parcourez vos fichiers</span>, plusieurs à la fois
         </span>
         <input
-          ref={inputRef}
           type="file"
           multiple
           accept={ACCEPT}
@@ -139,7 +167,14 @@ export function UploadDialog({ open, onClose, defaultCategory }: { open: boolean
       </label>
 
       <Field label="Catégorie de destination" htmlFor="up-cat">
-        <CategorySelect id="up-cat" value={category} onChange={setCategory} />
+        <CategorySelect
+          id="up-cat"
+          value={category}
+          onChange={(v) => {
+            touched.current = true;
+            setCategory(v);
+          }}
+        />
       </Field>
 
       {items.length > 0 && (
@@ -164,14 +199,21 @@ export function UploadDialog({ open, onClose, defaultCategory }: { open: boolean
                   <span className="truncate font-semibold">{it.file.name}</span>
                   <span className="shrink-0 text-xs text-muted">{formatBytes(it.file.size)}</span>
                 </div>
-                {it.status === "uploading" || it.status === "pending" ? (
+                {it.status === "uploading" ? (
                   <div className="h-1.5 overflow-hidden rounded-full bg-[#eef0f5]">
-                    <div className={cn("h-full rounded-full bg-primary", it.status === "uploading" ? "w-2/3 animate-pulse" : "w-0")} />
+                    <div className="h-full w-2/3 animate-pulse rounded-full bg-primary" />
                   </div>
                 ) : (
-                  <span className={cn("text-xs", it.status === "error" ? "text-reject-ink" : "text-muted")}>{it.message}</span>
+                  <span className={cn("text-xs", it.status === "error" ? "text-reject-ink" : "text-muted")}>
+                    {it.status === "ready" ? "Prête à importer" : it.message}
+                  </span>
                 )}
               </div>
+              {it.status === "ready" && !busy && (
+                <IconButton label={`Retirer ${it.file.name}`} onClick={() => setItems((l) => l.filter((x) => x !== it))} className="size-8">
+                  <X className="size-4" />
+                </IconButton>
+              )}
               {it.status === "done" && (
                 <span className="flex size-7 items-center justify-center rounded-full bg-ok-soft text-ok" aria-label="Importée">
                   <Check className="size-4" strokeWidth={2.8} />
